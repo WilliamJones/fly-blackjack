@@ -14,7 +14,15 @@
 // The seat is claimed inside a transaction: read, check it is free or stale,
 // write -- so two people clicking at once cannot both sit down.
 
-export const STALE_MS = 40000;
+export const STALE_MS = 40000;          // a seat whose heartbeat is older than this is up for grabs
+export const QUEUE_STALE_MS = 40000;    // a queue entry not touched for this long is skipped
+export const QUEUE_TOUCH_MS = 15000;    // waiting tabs refresh their entry this often
+
+/** The queue with abandoned entries dropped. Entries from before `seenAt`
+ *  existed fall back to their join time, so they age out on their own. */
+export function liveQueue(queue, at = Date.now()) {
+  return queue.filter(q => at - (q.seenAt ?? q.joinedAt ?? 0) < QUEUE_STALE_MS);
+}
 
 export function createFirestoreStore(sdk, db, uid, getName) {
   const { doc, collection, getDoc, setDoc, updateDoc, deleteDoc, addDoc,
@@ -64,7 +72,9 @@ export function createFirestoreStore(sdk, db, uid, getName) {
         });
       } catch {}
     },
-    async joinQueue() { await setDoc(myQueueRef, { name: getName(), joinedAt: now() }); },
+    async joinQueue() { await setDoc(myQueueRef, { name: getName(), joinedAt: now(), seenAt: now() }); },
+    // a waiting tab proves it is still there; a closed one stops and ages out
+    async touchQueue() { try { await updateDoc(myQueueRef, { seenAt: now() }); } catch {} },
     async leaveQueue() { try { await deleteDoc(myQueueRef); } catch {} },
     async publishLive(state) { try { await setDoc(liveRef, state); } catch {} },
     async saveBrain(brain) { try { await setDoc(brainRef, brain); } catch (e) { console.warn("saveBrain", e); } },

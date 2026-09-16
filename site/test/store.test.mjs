@@ -1,7 +1,7 @@
 // Two clients, one store. Run:  node test/store.test.mjs          (fake)
 //                              node test/store.test.mjs --emulator (real Firestore emulator)
 import assert from "node:assert/strict";
-import { createFirestoreStore, STALE_MS } from "../store-firestore.js";
+import { createFirestoreStore, STALE_MS, QUEUE_STALE_MS, liveQueue } from "../store-firestore.js";
 
 const useEmulator = process.argv.includes("--emulator");
 let db, sdk, teardown = async () => {};
@@ -48,6 +48,24 @@ await test("queue orders by arrival and leaving removes you", async () => {
   await holder.leaveQueue();
   const after = await new Promise(res => { const off = other.watchQueue(q => { if (q.length === 1) { off(); res(q); } }); });
   assert.deepEqual(after.map(q => q.id), [other.uid]);
+});
+
+await test("a waiting tab that stops touching its entry drops out of the live queue", async () => {
+  const t0 = 1_000_000;
+  const q = [{ id: "gone", joinedAt: t0, seenAt: t0 }, { id: "here", joinedAt: t0 + 1, seenAt: t0 + QUEUE_STALE_MS },
+             { id: "old-client", joinedAt: t0 + 2 }];                    // from before seenAt existed
+  assert.deepEqual(liveQueue(q, t0 + QUEUE_STALE_MS + 10).map(e => e.id), ["here"]);
+  assert.deepEqual(liveQueue(q, t0 + 10).map(e => e.id), ["gone", "here", "old-client"]);
+});
+
+await test("touching the queue refreshes seenAt", async () => {
+  await other.joinQueue();
+  const first = await new Promise(res => { const off = other.watchQueue(q => { const e = q.find(x => x.id === other.uid); if (e) { off(); res(e); } }); });
+  assert.ok(first.seenAt > 0);
+  await sleep(5); await other.touchQueue();
+  const second = await new Promise(res => { const off = other.watchQueue(q => { const e = q.find(x => x.id === other.uid); if (e && e.seenAt > first.seenAt) { off(); res(e); } }); });
+  assert.ok(second.seenAt > first.seenAt);
+  assert.equal(second.joinedAt, first.joinedAt);
 });
 
 await test("release hands the seat to the next player", async () => {

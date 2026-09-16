@@ -74,6 +74,8 @@ body{margin:0; background:var(--ground); color:var(--ink);
 .actions{display:flex; gap:8px; flex-wrap:wrap; margin-top:auto; align-items:center}
 .status{font:500 11px/1.6 "IBM Plex Mono",monospace; letter-spacing:.08em; text-transform:uppercase; color:#9AA3AB; margin-left:auto}
 .score{font:600 13px/1 "IBM Plex Mono",monospace; color:#E4E8EC; font-variant-numeric:tabular-nums}
+.clock{font:500 11px/1 "IBM Plex Mono",monospace; letter-spacing:.08em; text-transform:uppercase; color:#9AA3AB; font-variant-numeric:tabular-nums; min-width:0}
+.clock.urgent{color:var(--excite)}
 
 button{appearance:none; background:var(--surface); color:var(--ink); border:1px solid var(--rule-strong);
   border-radius:3px; padding:9px 14px; cursor:pointer;
@@ -131,6 +133,7 @@ button.primary:hover:not(:disabled){filter:brightness(1.08)}
 .list li.me{outline:1px solid var(--excite)}
 .list li.seat{background:var(--ink); color:var(--ground)}
 .list li.seat .n{color:var(--ground); opacity:.7}
+.list li.away{opacity:.5}
 .empty{font-size:12px; color:var(--muted); padding:4px 0}
 .pres{font:400 12px/1.6 "IBM Plex Mono",monospace; color:var(--muted); margin-top:8px}
 .pres b{color:var(--ink); font-weight:500}
@@ -207,6 +210,7 @@ th{font-weight:500; color:var(--muted); font-size:10px; letter-spacing:.1em; tex
         <button id="hit" class="primary" disabled>Hit</button>
         <button id="stand" disabled>Stand</button>
         <button id="double" disabled>Double</button>
+        <span class="clock" id="clock"></span>
         <span class="score" id="score"></span>
       </div>
     </section>

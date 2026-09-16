@@ -1,11 +1,14 @@
 import { FlyPlayer, total, drawCard, makeRng, basicStrategy, chartCells,
          HIT, STAND, DOUBLE, ACTION_NAMES } from "./bj.js";
 import { FlyAtTable } from "./fly3d.js";
+import { liveQueue, QUEUE_TOUCH_MS } from "./store-firestore.js";
 import { BrainActivity, BrainView } from "./brain3d.js";
 
 const $ = s => document.querySelector(s);
 const ROUNDS_PER_SEAT = 10;
 const HEARTBEAT_MS = 5000, STALE_MS = 40000;
+const MOVE_MS = 30000;        // time to act on "your move"; a timeout stands, two in a row stands you up
+const TICK_MS = 5000;         // every tab re-checks the seat and queue this often, so a vanished player is noticed
 const now = () => Date.now();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 class Abandoned extends Error {}
@@ -117,7 +120,8 @@ class SharedStore {
     // hand the seat over without the next player waiting out our 15 s.
     try { await ref.acquire({ holder: clientId, ttlMs: 1000 }); } catch {}
   }
-  async joinQueue() { await this.db.doc("queue/" + clientId).set({ name: myName(), joinedAt: now() }); }
+  async joinQueue() { this.joinedAt = now(); await this.db.doc("queue/" + clientId).set({ name: myName(), joinedAt: this.joinedAt, seenAt: now() }); }
+  async touchQueue() { try { await this.db.doc("queue/" + clientId).set({ name: myName(), joinedAt: this.joinedAt || now(), seenAt: now() }); } catch {} }
   async leaveQueue() { try { await this.db.doc("queue/" + clientId).delete(); } catch {} }
   async publishLive(state) { try { await this.db.doc("table/live").set(state); } catch {} }
   async saveBrain(brain) { try { await this.db.doc("fly/brain").set(brain); } catch (e) { console.warn("brain save", e); } }
@@ -138,7 +142,7 @@ class LocalStore {
   async claimSeat() { this.seat = { owner: clientId, name: myName(), since: now(), heartbeat: now() }; this.seatCb?.(this.seat); return true; }
   async heartbeat() {}
   async releaseSeat() { this.seat = null; this.seatCb?.(null); }
-  async joinQueue() {} async leaveQueue() {}
+  async joinQueue() {} async touchQueue() {} async leaveQueue() {}
   async publishLive() {}
   async saveBrain(b) { store.set("fly-table-brain", JSON.stringify(b)); }
   async addHand(r) { this.hands = [r, ...this.hands].slice(0, 12); this.handsCb?.(this.hands); }
@@ -149,7 +153,7 @@ const el = {
   dealerHand: $("#dealer-hand"), youHand: $("#you-hand"), flyHand: $("#fly-hand"),
   dealerTotal: $("#dealer-total"), youTotal: $("#you-total"), flyTotal: $("#fly-total"),
   youVerdict: $("#you-verdict"), flyVerdict: $("#fly-verdict"), youName: $("#you-name"),
-  think: $("#think"), status: $("#status"), score: $("#score"), values: $("#values"),
+  think: $("#think"), status: $("#status"), score: $("#score"), values: $("#values"), clock: $("#clock"),
   hit: $("#hit"), stand: $("#stand"), double: $("#double"),
 };
 
@@ -278,9 +282,26 @@ function setButtons(legal) {
   el.hit.disabled = !legal.includes(HIT); el.stand.disabled = !legal.includes(STAND);
   el.double.disabled = !legal.includes(DOUBLE);
 }
+let moveTimer = null, clockTimer = null, missedMoves = 0;
 function waitAction(legal) {
   setButtons(legal);
-  return new Promise(res => { resolveAction = a => { resolveAction = null; setButtons([]); res(a); }; });
+  const deadline = now() + MOVE_MS;
+  clockTimer = setInterval(() => {
+    const left = Math.max(0, deadline - now());
+    el.clock.textContent = `${Math.ceil(left / 1000)}s to act`;
+    el.clock.classList.toggle("urgent", left < 10000);
+  }, 250);
+  return new Promise(res => {
+    const finish = (a, timedOut) => {
+      clearTimeout(moveTimer); clearInterval(clockTimer); el.clock.textContent = "";
+      resolveAction = null; setButtons([]);
+      missedMoves = timedOut ? missedMoves + 1 : 0;
+      if (timedOut && missedMoves >= 2) seated = false;      // twice in a row: you have left; the seat goes on
+      res(a);
+    };
+    resolveAction = a => finish(a, false);
+    moveTimer = setTimeout(() => { if (resolveAction) finish(STAND, true); }, MOVE_MS);
+  });
 }
 el.hit.addEventListener("click", () => resolveAction?.(HIT));
 el.stand.addEventListener("click", () => resolveAction?.(STAND));
@@ -393,7 +414,7 @@ async function playRound() {
 }
 
 async function runSeat() {
-  seated = true; round = 0; score = { you: 0, fly: 0 };
+  seated = true; round = 0; score = { you: 0, fly: 0 }; missedMoves = 0;
   $("#join").hidden = true; $("#leave").hidden = true; $("#stand-up").hidden = false;
   roomApi?.presence({ name: myName(), role: "seat" });
   heartbeatTimer = setInterval(() => backend?.heartbeat(), HEARTBEAT_MS);
@@ -414,16 +435,22 @@ async function runSeat() {
 // ------------------------------------------------------- seat & queue
 let seatDoc = null, queue = [], inQueue = false, claiming = false, retryTimer = null;
 
+const seatStale = () => !!seatDoc?.owner && now() - (seatDoc.heartbeat || 0) > STALE_MS;
 function renderQueue() {
   const list = $("#queue"); list.replaceChildren();
+  const live = liveQueue(queue), liveIds = new Set(live.map(q => q.id));
   if (seatDoc?.owner) {
-    const li = document.createElement("li"); li.className = "seat" + (seatDoc.owner === clientId ? " me" : "");
-    li.innerHTML = `<span class="n">▶</span><span>${seatDoc.name || "Someone"}</span><span style="margin-left:auto;font-size:11px;opacity:.7">playing</span>`;
+    const stale = seatStale();
+    const li = document.createElement("li"); li.className = "seat" + (seatDoc.owner === clientId ? " me" : "") + (stale ? " away" : "");
+    li.innerHTML = `<span class="n">▶</span><span>${seatDoc.name || "Someone"}</span><span style="margin-left:auto;font-size:11px;opacity:.7">${stale ? "away · seat opening" : "playing"}</span>`;
     list.append(li);
   }
-  queue.forEach((q, i) => {
-    const li = document.createElement("li"); li.className = q.id === clientId ? "me" : "";
-    li.innerHTML = `<span class="n">${i + 1}</span><span>${q.name || "Someone"}</span>`;
+  let n = 0;
+  queue.forEach(q => {
+    const here = liveIds.has(q.id);
+    const li = document.createElement("li"); li.className = (q.id === clientId ? "me" : "") + (here ? "" : " away");
+    li.innerHTML = `<span class="n">${here ? ++n : "·"}</span><span>${q.name || "Someone"}</span>` +
+      (here ? "" : `<span style="margin-left:auto;font-size:11px;opacity:.7">away</span>`);
     list.append(li);
   });
   $("#queue-empty").hidden = !!(seatDoc?.owner || queue.length);
@@ -431,13 +458,14 @@ function renderQueue() {
   inQueue = queue.some(q => q.id === clientId);
   $("#join").hidden = seated || inQueue;
   $("#leave").hidden = seated || !inQueue;
-  $("#join").textContent = (seatDoc?.owner && now() - (seatDoc.heartbeat || 0) < STALE_MS) || queue.length ? "Join the queue" : "Sit down";
+  $("#join").textContent = (seatDoc?.owner && !seatStale()) || live.length ? "Join the queue" : "Sit down";
 }
 
 async function maybeTakeSeat() {
   if (seated || claiming || !backend) return;
-  const seatFree = !seatDoc?.owner || now() - (seatDoc.heartbeat || 0) > STALE_MS;
-  const myTurn = queue.length ? queue[0].id === clientId : false;
+  const seatFree = !seatDoc?.owner || seatStale();
+  const live = liveQueue(queue);                 // people who closed their tab do not hold a place
+  const myTurn = live.length ? live[0].id === clientId : false;
   if (!seatFree || !myTurn) { clearTimeout(retryTimer); retryTimer = null; return; }
   claiming = true;
   let got = false;
@@ -452,7 +480,7 @@ async function maybeTakeSeat() {
 $("#join").addEventListener("click", async () => {
   if (!backend) return;
   if (backend instanceof LocalStore) { if (await backend.claimSeat()) runSeat(); return; }
-  await backend.joinQueue();
+  await backend.joinQueue(); lastTouch = now();
   roomApi?.presence({ name: myName(), role: "queue" });
 });
 $("#leave").addEventListener("click", async () => { await backend?.leaveQueue(); roomApi?.presence({ name: myName(), role: "watch" }); });
@@ -489,6 +517,11 @@ backend.watchBrain(async b => {
 });
 backend.watchSeat(d => { seatDoc = d; renderQueue(); maybeTakeSeat(); });
 backend.watchQueue(q => { queue = q; renderQueue(); maybeTakeSeat(); });
+let lastTouch = 0;
+setInterval(() => {
+  if (inQueue && !seated && now() - lastTouch >= QUEUE_TOUCH_MS) { lastTouch = now(); backend.touchQueue(); }
+  renderQueue(); maybeTakeSeat();
+}, TICK_MS);
 backend.watchLive(s => { if (!seated && s) renderTable(s); });
 backend.watchHands(hands => {
   const feed = $("#feed"); feed.replaceChildren();
